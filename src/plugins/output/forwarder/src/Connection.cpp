@@ -88,7 +88,7 @@ Connection::forward_message(ipx_msg_ipfix_t *msg)
 
     } catch (const ConnectionError &err) {
         on_connection_lost();
-        throw err;
+        throw;
     }
 }
 
@@ -135,7 +135,7 @@ Connection::advance_transfers()
         }
     } catch (ConnectionError& err) {
         on_connection_lost();
-        throw err;
+        throw;
     }
 }
 
