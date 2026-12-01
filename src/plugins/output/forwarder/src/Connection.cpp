@@ -236,12 +236,14 @@ Connection::get_or_create_sender(ipx_msg_ipfix_t *msg)
     if (m_senders.find(odid) == m_senders.end()) {
         m_senders.emplace(odid,
             std::unique_ptr<Sender>(new Sender(
+                m_log_ctx,
                 [&](Message &msg) {
                     send_message(msg);
                 },
                 m_con_params.protocol == Protocol::TCP,
                 m_con_params.protocol != Protocol::TCP ? m_tmplts_resend_pkts : 0,
-                m_con_params.protocol != Protocol::TCP ? m_tmplts_resend_secs : 0)));
+                m_con_params.protocol != Protocol::TCP ? m_tmplts_resend_secs : 0,
+                m_con_params.protocol == Protocol::TCP ? MSG_MAX_LENGTH_TCP : MSG_MAX_LENGTH_UDP)));
     }
 
     Sender &sender = *m_senders[odid].get();

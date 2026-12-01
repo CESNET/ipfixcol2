@@ -73,6 +73,20 @@ public:
     add_set(const fds_ipfix_set_hdr *set);
 
     /**
+     * \brief Add a single data record to a data set with the specified ID
+     *
+     * If the last set in the message is a set with the same ID, the record is appended to it,
+     * otherwise a new set is started.
+     *
+     * \param set_id  The data set ID (i.e. the template ID)
+     * \param data    Pointer to the record data
+     * \param length  Length of the record data
+     * \warning No data is copied, the pointer is stored directly
+     */
+    void
+    add_data_record(uint16_t set_id, const uint8_t *data, uint16_t length);
+
+    /**
      * \brief Add a template
      * \param tmplt  The template
      * \note Unlike add_set, the template data is copied and stored in an internal buffer
@@ -99,6 +113,12 @@ public:
      */
     void
     finalize();
+
+    /**
+     * \brief Get the number of parts the message consists of
+     * \return The number of parts
+     */
+    size_t parts_count() const { return m_parts.size(); }
 
     /**
      * \brief Access the message parts

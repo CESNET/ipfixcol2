@@ -48,19 +48,31 @@
 
 constexpr size_t TMPLTMSG_MAX_LENGTH = 2500; //NOTE: Maybe this should be configurable from the XML?
 
+/// Maximum length of an IPFIX message sent over TCP
+constexpr size_t MSG_MAX_LENGTH_TCP = UINT16_MAX;
+
+/// Maximum length of an IPFIX message sent over UDP (65535 - 20 B IPv4 header - 8 B UDP header)
+constexpr size_t MSG_MAX_LENGTH_UDP = UINT16_MAX - 20 - 8;
+
+/// Maximum number of parts (iovecs) of a message, sendmsg() fails with EMSGSIZE for more than UIO_MAXIOV (1024)
+constexpr size_t MSG_MAX_PARTS = 1000;
+
 /// A class to emit the messages to be sent through the connection in the process of forwarding a message
 /// Each connection contains one sender per ODID
 class Sender {
 public:
     /**
      * \brief The constructor
+     * \param log_ctx             Plugin context for reporting dropped records and templates
      * \param emit_callback       The callback to be called when the sender emits a message to be sent
      * \param do_withdrawals      Specifies whether template messages should include withdrawals
      * \param tmplts_resend_pkts  Interval in packets after which templates are resend (0 = never)
      * \param tmplts_resend_secs  Interval in seconds after which templates are resend (0 = never)
+     * \param max_msg_length      Maximum length of an emitted message, larger messages are split
      */
-    Sender(std::function<void(Message &)> emit_callback, bool do_withdrawals,
-           unsigned int tmplts_resend_pkts, unsigned int tmplts_resend_secs);
+    Sender(ipx_ctx_t *log_ctx, std::function<void(Message &)> emit_callback, bool do_withdrawals,
+           unsigned int tmplts_resend_pkts, unsigned int tmplts_resend_secs,
+           size_t max_msg_length = MSG_MAX_LENGTH_TCP);
 
     /**
      * \brief Receive an IPFIX message and emit messages to be sent to the receiving host
@@ -84,6 +96,8 @@ public:
     clear_templates();
 
 private:
+    ipx_ctx_t *m_log_ctx;
+
     std::function<void(Message &)> m_emit_callback;
 
     bool m_do_withdrawals;
@@ -91,6 +105,8 @@ private:
     unsigned int m_tmplts_resend_pkts;
 
     unsigned int m_tmplts_resend_secs;
+
+    size_t m_max_msg_length;
 
     uint32_t m_seq_num = 0;
 
@@ -104,6 +120,18 @@ private:
 
     void
     process_templates(const fds_tsnapshot_t *tsnap, uint32_t next_seq_num);
+
+    void
+    add_data_set(ipx_msg_ipfix_t *msg, fds_ipfix_set_hdr *set_hdr, uint32_t first_drec_idx);
+
+    bool
+    record_fits_empty_message(size_t record_length) const;
+
+    bool
+    fits_in_message(size_t length) const;
+
+    void
+    emit_and_start_new_message(uint32_t next_seq_num);
 
     void
     emit_message();

@@ -70,6 +70,14 @@ Message::add_set(const fds_ipfix_set_hdr *set)
 }
 
 void
+Message::add_data_record(uint16_t set_id, const uint8_t *data, uint16_t length)
+{
+    require_set(set_id);
+    add_part((uint8_t *) data, length);
+    m_current_set_hdr->length += length;
+}
+
+void
 Message::add_template(const fds_template *tmplt)
 {
     require_set(get_set_id(tmplt->type));
@@ -123,6 +131,16 @@ Message::add_part(uint8_t *data, uint16_t length)
 
     if (UINT16_MAX - m_length < length) {
         throw std::logic_error("message exceeds maximum size");
+    }
+
+    // If the data directly follows the previous (non-buffer) part, just extend it to keep the number of parts low
+    if (!m_parts.empty() && !m_last_part_from_buffer) {
+        iovec &last = m_parts.back();
+        if ((uint8_t *) last.iov_base + last.iov_len == data) {
+            last.iov_len += length;
+            m_length += length;
+            return;
+        }
     }
 
     iovec part;

@@ -41,6 +41,7 @@
 
 #include "Sender.h"
 #include <libfds.h>
+#include <algorithm>
 
 static constexpr const size_t TMPLT_WDRL_ALL_SIZE = 16;
 
@@ -91,12 +92,15 @@ private:
     uint32_t m_idx = 0;
 };
 
-Sender::Sender(std::function<void(Message &)> emit_callback, bool do_withdrawals,
-               unsigned int tmplts_resend_pkts, unsigned int tmplts_resend_secs) :
+Sender::Sender(ipx_ctx_t *log_ctx, std::function<void(Message &)> emit_callback, bool do_withdrawals,
+               unsigned int tmplts_resend_pkts, unsigned int tmplts_resend_secs,
+               size_t max_msg_length) :
+    m_log_ctx(log_ctx),
     m_emit_callback(emit_callback),
     m_do_withdrawals(do_withdrawals),
     m_tmplts_resend_pkts(tmplts_resend_pkts),
-    m_tmplts_resend_secs(tmplts_resend_secs)
+    m_tmplts_resend_secs(tmplts_resend_secs),
+    m_max_msg_length(max_msg_length)
 {
 }
 
@@ -160,7 +164,14 @@ Sender::process_message(ipx_msg_ipfix_t *msg)
                 continue;
             }
 
-            m_message.add_set(set_hdr);
+            if (!record_fits_empty_message(drec->rec.tmplt->raw.length)) {
+                // All records in this set depend on the template we skipped.
+                drecs_iter.get_drec_after_set(set_hdr);
+                emit_and_start_new_message(m_seq_num + drecs_iter.idx());
+                continue;
+            }
+
+            add_data_set(msg, set_hdr, drecs_iter.idx());
             continue;
         }
 
@@ -205,30 +216,98 @@ Sender::lose_message(ipx_msg_ipfix_t *msg)
     m_seq_num += ipx_msg_ipfix_get_drec_cnt(msg);
 }
 
+bool
+Sender::record_fits_empty_message(size_t record_length) const
+{
+    return sizeof(fds_ipfix_msg_hdr) + sizeof(fds_ipfix_set_hdr) + record_length <= m_max_msg_length;
+}
+
+bool
+Sender::fits_in_message(size_t length) const
+{
+    // Reserve 2 parts, adding a set or a record can add a set header part and a data part
+    return m_message.length() + length <= m_max_msg_length
+        && m_message.parts_count() + 2 <= MSG_MAX_PARTS;
+}
+
+void
+Sender::emit_and_start_new_message(uint32_t next_seq_num)
+{
+    if (!m_message.empty()) {
+        m_message.finalize();
+        emit_message();
+    }
+
+    fds_ipfix_msg_hdr msg_hdr = *m_message.header();
+    msg_hdr.seq_num = htonl(next_seq_num);
+    m_message.start(&msg_hdr);
+}
+
+void
+Sender::add_data_set(ipx_msg_ipfix_t *msg, fds_ipfix_set_hdr *set_hdr, uint32_t first_drec_idx)
+{
+    uint16_t set_len = ntohs(set_hdr->length);
+
+    // The whole set fits into the current message
+    if (fits_in_message(set_len)) {
+        m_message.add_set(set_hdr);
+        return;
+    }
+
+    // The whole set fits into a new message
+    if (sizeof(fds_ipfix_msg_hdr) + set_len <= m_max_msg_length) {
+        emit_and_start_new_message(m_seq_num + first_drec_idx);
+        m_message.add_set(set_hdr);
+        return;
+    }
+
+    // The set is too large to fit into any message, split it by the records it contains
+    uint16_t set_id = ntohs(set_hdr->flowset_id);
+    const uint8_t *set_end = (const uint8_t *) set_hdr + set_len;
+    uint32_t drec_cnt = ipx_msg_ipfix_get_drec_cnt(msg);
+
+    for (uint32_t idx = first_drec_idx; idx < drec_cnt; idx++) {
+        ipx_ipfix_record *drec = ipx_msg_ipfix_get_drec(msg, idx);
+        if (drec->rec.data >= set_end) {
+            break;
+        }
+
+        if (!record_fits_empty_message(drec->rec.size)) {
+            IPX_CTX_WARNING(m_log_ctx, "Dropping %u-byte data record from set %u (message limit %zu bytes)",
+                unsigned(drec->rec.size), unsigned(set_id), m_max_msg_length);
+            emit_and_start_new_message(m_seq_num + idx + 1);
+            continue;
+        }
+
+        if (!fits_in_message(sizeof(fds_ipfix_set_hdr) + drec->rec.size)) {
+            emit_and_start_new_message(m_seq_num + idx);
+        }
+
+        m_message.add_data_record(set_id, drec->rec.data, drec->rec.size);
+    }
+}
+
 void
 Sender::process_templates(const fds_tsnapshot_t *tsnap, uint32_t next_seq_num)
 {
-    auto emit_and_start_new_message = [&]() {
-        m_message.finalize();
-
-        emit_message();
-
-        fds_ipfix_msg_hdr msg_hdr = *m_message.header();
-        msg_hdr.seq_num = htonl(next_seq_num);
-        m_message.start(&msg_hdr);
-    };
-
+    const size_t batch_limit = std::min(TMPLTMSG_MAX_LENGTH, m_max_msg_length);
     if (m_do_withdrawals) {
-        if (m_message.length() + TMPLT_WDRL_ALL_SIZE > TMPLTMSG_MAX_LENGTH && !m_message.empty()) {
-            emit_and_start_new_message();
+        if (m_message.length() + TMPLT_WDRL_ALL_SIZE > batch_limit && !m_message.empty()) {
+            emit_and_start_new_message(next_seq_num);
         }
         m_message.add_template_withdrawal_all();
     }
 
     tsnapshot_for_each(tsnap, [&](const fds_template *tmplt) {
+        if (!record_fits_empty_message(tmplt->raw.length)) {
+            IPX_CTX_WARNING(m_log_ctx, "Skipping %u-byte template %u and its data sets (message limit %zu bytes)",
+                unsigned(tmplt->raw.length), unsigned(tmplt->id), m_max_msg_length);
+            return;
+        }
+
         // Should we start another message?
-        if (m_message.length() + sizeof(fds_ipfix_set_hdr) + tmplt->raw.length > TMPLTMSG_MAX_LENGTH && !m_message.empty()) {
-            emit_and_start_new_message();
+        if (m_message.length() + sizeof(fds_ipfix_set_hdr) + tmplt->raw.length > batch_limit && !m_message.empty()) {
+            emit_and_start_new_message(next_seq_num);
         }
 
         m_message.add_template(tmplt);
