@@ -79,7 +79,8 @@ if (ENABLE_TESTS AND ENABLE_TESTS_COVERAGE)
 endif()
 
 ## -----------------------------------------------------------------------------
-# Find libfds
+# Find libfds (if it is not installed, it is downloaded and built, see
+# CMakeModules/FindLibFds.cmake for options)
 find_package(LibFds 0.2.0 REQUIRED)
 
 # Find rst2man
